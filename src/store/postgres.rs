@@ -247,6 +247,58 @@ impl DavStore for PgDavStore {
         rows.iter().map(row_to_principal).collect()
     }
 
+    async fn update_principal(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<Principal, StoreError> {
+        let row = sqlx::query(
+            "UPDATE dav_principals SET display_name = $2, email = $3
+             WHERE username = $1
+             RETURNING id, username, display_name, email, created_at",
+        )
+        .bind(username)
+        .bind(display_name)
+        .bind(email)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row_to_principal(&row)
+    }
+
+    async fn set_principal_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), StoreError> {
+        let res = sqlx::query("UPDATE dav_principals SET password_hash = $2 WHERE username = $1")
+            .bind(username)
+            .bind(phc_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn get_principal_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT password_hash FROM dav_principals WHERE username = $1")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        match row {
+            None => Err(StoreError::NotFound),
+            Some(r) => r.try_get("password_hash").map_err(map_sqlx_err),
+        }
+    }
+
     async fn create_collection(&self, input: NewCollection) -> Result<Collection, StoreError> {
         validate_segment(&input.slug, "slug")?;
         let id = Uuid::new_v4();
@@ -694,16 +746,37 @@ impl DavStore for PgDavStore {
 
         match since_token {
             None => {
+                // Per-object last-modified revision (see memory store) so a
+                // truncated initial sync can resume without skipping objects.
+                let log_rows = sqlx::query(
+                    "SELECT sync_token, href_name FROM dav_sync_log
+                     WHERE collection_id = $1 ORDER BY id ASC",
+                )
+                .bind(collection_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+                let mut latest_rev: HashMap<String, u64> = HashMap::new();
+                for r in log_rows {
+                    let rev: i64 = r.try_get("sync_token").map_err(map_sqlx_err)?;
+                    let href: String = r.try_get("href_name").map_err(map_sqlx_err)?;
+                    latest_rev.insert(href, i64_to_u64(rev));
+                }
                 let objs = self.list_objects(collection_id).await?;
-                let changes = objs
+                let mut changes: Vec<SyncChange> = objs
                     .into_iter()
                     .map(|obj| SyncChange {
-                        sync_token: current,
+                        sync_token: latest_rev.get(&obj.href_name).copied().unwrap_or(current),
                         href_name: obj.href_name.clone(),
                         deleted: false,
                         object: Some(obj),
                     })
                     .collect();
+                changes.sort_by(|a, b| {
+                    a.sync_token
+                        .cmp(&b.sync_token)
+                        .then_with(|| a.href_name.cmp(&b.href_name))
+                });
                 Ok((current, changes))
             }
             Some(since) => {
@@ -748,7 +821,11 @@ impl DavStore for PgDavStore {
                         object: obj,
                     });
                 }
-                changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+                changes.sort_by(|a, b| {
+                    a.sync_token
+                        .cmp(&b.sync_token)
+                        .then_with(|| a.href_name.cmp(&b.href_name))
+                });
                 Ok((current, changes))
             }
         }

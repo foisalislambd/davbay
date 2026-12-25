@@ -19,6 +19,8 @@ format = "pretty"
 
 [storage]
 # Storage backend: "memory" (standalone/dev) or "postgres" (production).
+# Setting DATABASE_URL env implies "postgres" (unless DAVBAY_BACKEND=memory);
+# environment variables override TOML.
 backend = "memory"
 # PostgreSQL connection URI (used when backend = "postgres").
 # database_url = "postgres://davbay:secret@localhost:5432/davbay"
@@ -27,11 +29,18 @@ max_connections = 16
 [auth]
 # HTTP Basic authentication realm.
 realm = "davbay"
+# Service token for POST /admin/principals, GET /admin/health and /metrics.
+# Prefer DAVBAY_SERVICE_TOKEN / SERVICE_TOKEN env. Without a token the
+# admin API is disabled and /metrics is unauthenticated (bind privately).
+# service_token = "change-me-strong-random"
 # Optional static bearer tokens mapped to usernames (for automation/tests).
 # [auth.bearer_tokens]
 # "dev-token-change-me" = "alice"
 
 # Bootstrap principals created on startup (useful for standalone mode).
+# On postgres the password is persisted as an Argon2id hash in
+# dav_principals.password_hash, so removing the entry does not lock the
+# user out; changing it here updates the stored hash on startup.
 # Passwords starting with "$argon2" are verified with Argon2id; generate via `davbay hash-password`.
 [[principals]]
 username = "alice"

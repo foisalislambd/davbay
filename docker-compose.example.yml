@@ -1,0 +1,44 @@
+# davbay production example: PostgreSQL persistence + service-token
+# provisioning for the mailox panel. Copy to docker-compose.yml, set real
+# secrets in a local .env (never commit it), then `docker compose up -d`.
+#
+# Required .env values:
+#   POSTGRES_PASSWORD=<strong random>
+#   DAVBAY_SERVICE_TOKEN=<strong random shared secret for the panel>
+services:
+  davbay-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: davbay
+      POSTGRES_USER: davbay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - davbay-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U davbay -d davbay"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  davbay:
+    image: ghcr.io/foisalislambd/davbay:latest
+    # Or build locally: build: .
+    restart: unless-stopped
+    depends_on:
+      davbay-db:
+        condition: service_healthy
+    environment:
+      # DATABASE_URL alone selects the postgres backend (no TOML needed).
+      DATABASE_URL: postgres://davbay:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@davbay-db:5432/davbay
+      DAVBAY_BIND: 0.0.0.0:8082
+      # Guards POST /admin/principals, GET /admin/health and /metrics.
+      DAVBAY_SERVICE_TOKEN: ${DAVBAY_SERVICE_TOKEN:?set DAVBAY_SERVICE_TOKEN in .env}
+    ports:
+      # Prefer putting davbay behind your TLS reverse proxy and not
+      # exposing this port (or /metrics, /admin/*) to the internet.
+      - "8082:8082"
+    command: ["serve"]
+
+volumes:
+  davbay-db-data:

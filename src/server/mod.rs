@@ -16,16 +16,16 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::Router;
 use tracing::Instrument;
 
 use crate::store::DavStore;
 
 pub use auth::{
-    hash_bearer_token, hash_password_argon2id, verify_password_argon2id, Argon2Authenticator,
-    AuthCredentials, AuthError, Authenticator, CompositeAuthBackend, DavAuthBackend, PgAuthBackend,
-    StaticAuthenticator,
+    constant_time_eq, hash_bearer_token, hash_password_argon2id, verify_password_argon2id,
+    Argon2Authenticator, AuthCredentials, AuthError, Authenticator, CompositeAuthBackend,
+    DavAuthBackend, PgAuthBackend, StaticAuthenticator,
 };
 pub use error::ServerError;
 pub use imip::{ImipMailer, ImipMessage, NoopImipMailer, RecordingImipMailer, WebhookImipMailer};
@@ -42,6 +42,16 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Per-request processing timeout (default 30 seconds).
     pub request_timeout: Duration,
+    /// Shared secret guarding `POST /admin/principals`, `GET /admin/health`,
+    /// and (when set) `/metrics`. `None`/empty disables the admin API (404).
+    /// Set via `DAVBAY_SERVICE_TOKEN` / `SERVICE_TOKEN`; never commit it.
+    pub service_token: Option<String>,
+    /// Storage backend label reported by `GET /admin/health`
+    /// (`"postgres"` or `"memory"`).
+    pub backend: String,
+    /// Auto-provision a principal (with default collections) on the first
+    /// successful authentication when no principal row exists yet.
+    pub auto_provision: bool,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +61,9 @@ impl Default for ServerConfig {
             realm: "davbay".into(),
             max_body_bytes: 10 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
+            service_token: None,
+            backend: "memory".into(),
+            auto_provision: true,
         }
     }
 }
@@ -137,6 +150,11 @@ where
         .route("/health", get(handlers::healthz))
         .route("/healthz", get(handlers::healthz))
         .route("/metrics", get(handlers::metrics::<S, A>))
+        .route(
+            "/admin/principals",
+            post(handlers::admin_create_principal::<S, A>),
+        )
+        .route("/admin/health", get(handlers::admin_health::<S, A>))
         .route(
             "/.well-known/caldav",
             any(handlers::well_known_redirect::<S, A>),

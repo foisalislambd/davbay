@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -51,6 +52,21 @@ pub fn verify_password_argon2id(password: &str, phc_hash: &str) -> bool {
 #[async_trait]
 pub trait DavAuthBackend: Send + Sync {
     async fn authenticate(&self, creds: AuthCredentials) -> Result<Option<String>, AuthError>;
+
+    /// Persist an Argon2id PHC password hash for `username` so a principal
+    /// provisioned via `/admin/principals` (or bootstrap) can log in with
+    /// HTTP Basic immediately and after restarts. Backends that cannot
+    /// store credentials return an error; callers that also write the hash
+    /// to the `DavStore` may treat that as non-fatal.
+    async fn set_user_password_hash(
+        &self,
+        _username: &str,
+        _phc_hash: &str,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::Backend(
+            "auth backend does not support credential provisioning".into(),
+        ))
+    }
 }
 
 /// Backwards-compatible alias for `DavAuthBackend`.
@@ -72,13 +88,15 @@ impl StoredSecret {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+/// Constant-time byte comparison for service tokens and plain secrets.
+/// Length mismatch still walks the longer input to avoid trivial timing leaks.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u32;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u32::from(x ^ y);
     }
     diff == 0
 }
@@ -86,8 +104,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Authenticator supporting Argon2id password hashes, plaintext dev passwords, and Bearer tokens.
 #[derive(Debug, Default, Clone)]
 pub struct StaticAuthenticator {
-    users: HashMap<String, StoredSecret>,
-    tokens: HashMap<String, String>,
+    users: Arc<RwLock<HashMap<String, StoredSecret>>>,
+    tokens: Arc<RwLock<HashMap<String, String>>>,
 }
 
 /// Alias emphasizing Argon2id support.
@@ -103,7 +121,7 @@ impl StaticAuthenticator {
     /// it is verified with Argon2id; otherwise it is matched directly (for dev/tests).
     #[must_use]
     pub fn with_user(
-        mut self,
+        self,
         username: impl Into<String>,
         password_or_hash: impl Into<String>,
     ) -> Self {
@@ -113,18 +131,23 @@ impl StaticAuthenticator {
         } else {
             StoredSecret::Plain(raw)
         };
-        self.users.insert(username.into(), secret);
+        self.users
+            .write()
+            .expect("auth lock")
+            .insert(username.into(), secret);
         self
     }
 
     /// Register a user by hashing their plaintext password with Argon2id immediately.
     pub fn with_argon2_user(
-        mut self,
+        self,
         username: impl Into<String>,
         plaintext_password: &str,
     ) -> Result<Self, AuthError> {
         let hash = hash_password_argon2id(plaintext_password)?;
         self.users
+            .write()
+            .expect("auth lock")
             .insert(username.into(), StoredSecret::Argon2Hash(hash));
         Ok(self)
     }
@@ -132,23 +155,24 @@ impl StaticAuthenticator {
     /// Register an explicit PHC Argon2id hash for `username`.
     #[must_use]
     pub fn with_argon2_hash(
-        mut self,
+        self,
         username: impl Into<String>,
         phc_hash: impl Into<String>,
     ) -> Self {
         self.users
+            .write()
+            .expect("auth lock")
             .insert(username.into(), StoredSecret::Argon2Hash(phc_hash.into()));
         self
     }
 
     /// Register a Bearer token mapping to `username`.
     #[must_use]
-    pub fn with_bearer_token(
-        mut self,
-        token: impl Into<String>,
-        username: impl Into<String>,
-    ) -> Self {
-        self.tokens.insert(token.into(), username.into());
+    pub fn with_bearer_token(self, token: impl Into<String>, username: impl Into<String>) -> Self {
+        self.tokens
+            .write()
+            .expect("auth lock")
+            .insert(token.into(), username.into());
         self
     }
 }
@@ -157,12 +181,41 @@ impl StaticAuthenticator {
 impl DavAuthBackend for StaticAuthenticator {
     async fn authenticate(&self, creds: AuthCredentials) -> Result<Option<String>, AuthError> {
         match creds {
-            AuthCredentials::Basic { username, password } => match self.users.get(&username) {
-                Some(secret) if secret.verify(&password) => Ok(Some(username)),
-                _ => Ok(None),
-            },
-            AuthCredentials::Bearer { token } => Ok(self.tokens.get(&token).cloned()),
+            AuthCredentials::Basic { username, password } => {
+                let secret = self
+                    .users
+                    .read()
+                    .expect("auth lock")
+                    .get(&username)
+                    .cloned();
+                match secret {
+                    Some(secret) if secret.verify(&password) => Ok(Some(username)),
+                    _ => Ok(None),
+                }
+            }
+            AuthCredentials::Bearer { token } => {
+                let tokens = self.tokens.read().expect("auth lock");
+                let mut found = None;
+                for (known, user) in tokens.iter() {
+                    if constant_time_eq(known.as_bytes(), token.as_bytes()) {
+                        found = Some(user.clone());
+                    }
+                }
+                Ok(found)
+            }
         }
+    }
+
+    async fn set_user_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), AuthError> {
+        self.users.write().expect("auth lock").insert(
+            username.to_owned(),
+            StoredSecret::Argon2Hash(phc_hash.to_owned()),
+        );
+        Ok(())
     }
 }
 
@@ -223,9 +276,18 @@ impl PgAuthBackend {
         plaintext_password: &str,
     ) -> Result<(), AuthError> {
         let phc = hash_password_argon2id(plaintext_password)?;
+        self.set_user_password_hash(username, &phc).await
+    }
+
+    /// Store an already-computed Argon2id PHC hash on `dav_principals.password_hash`.
+    pub async fn set_user_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), AuthError> {
         let res = sqlx::query("UPDATE dav_principals SET password_hash = $2 WHERE username = $1")
             .bind(username)
-            .bind(&phc)
+            .bind(phc_hash)
             .execute(&self.pool)
             .await
             .map_err(|e| AuthError::Backend(e.to_string()))?;
@@ -332,6 +394,14 @@ impl DavAuthBackend for PgAuthBackend {
             }
         }
     }
+
+    async fn set_user_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), AuthError> {
+        PgAuthBackend::set_user_password_hash(self, username, phc_hash).await
+    }
 }
 
 /// Chains a primary authentication backend (e.g. `PgAuthBackend`) with a fallback
@@ -356,6 +426,24 @@ impl<A: DavAuthBackend, B: DavAuthBackend> DavAuthBackend for CompositeAuthBacke
             return Ok(Some(user));
         }
         self.fallback.authenticate(creds).await
+    }
+
+    async fn set_user_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), AuthError> {
+        // Persist in the primary (e.g. Postgres); mirror into the fallback
+        // (e.g. static) so either path can authenticate immediately.
+        let primary = self
+            .primary
+            .set_user_password_hash(username, phc_hash)
+            .await;
+        let fallback = self
+            .fallback
+            .set_user_password_hash(username, phc_hash)
+            .await;
+        primary.or(fallback)
     }
 }
 

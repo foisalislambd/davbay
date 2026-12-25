@@ -107,6 +107,27 @@ impl DavStore for SharedStore {
     ) -> Result<Vec<davbay::store::Principal>, davbay::store::StoreError> {
         self.0.search_principals(query).await
     }
+    async fn update_principal(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<davbay::store::Principal, davbay::store::StoreError> {
+        self.0.update_principal(username, display_name, email).await
+    }
+    async fn set_principal_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), davbay::store::StoreError> {
+        self.0.set_principal_password_hash(username, phc_hash).await
+    }
+    async fn get_principal_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, davbay::store::StoreError> {
+        self.0.get_principal_password_hash(username).await
+    }
     async fn create_collection(
         &self,
         input: davbay::store::NewCollection,

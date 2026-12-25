@@ -93,13 +93,17 @@ impl Default for StorageSection {
     }
 }
 
-/// Authentication realm and optional static Bearer tokens.
+/// Authentication realm, optional static Bearer tokens, and the service
+/// token guarding `/admin/*` (and `/metrics` when set). Prefer the
+/// `DAVBAY_SERVICE_TOKEN` / `SERVICE_TOKEN` environment variable over TOML.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthSection {
     #[serde(default = "default_realm")]
     pub realm: String,
     #[serde(default)]
     pub bearer_tokens: HashMap<String, String>,
+    #[serde(default)]
+    pub service_token: Option<String>,
 }
 
 impl Default for AuthSection {
@@ -107,6 +111,7 @@ impl Default for AuthSection {
         Self {
             realm: default_realm(),
             bearer_tokens: HashMap::new(),
+            service_token: None,
         }
     }
 }
@@ -157,15 +162,61 @@ impl AppConfig {
     /// Load configuration from a TOML file if provided, otherwise return defaults,
     /// then validate all settings before startup.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
-        let cfg = match path {
+        let mut cfg = match path {
             Some(p) => {
                 let raw = std::fs::read_to_string(p)?;
                 toml::from_str(&raw)?
             }
             None => Self::default(),
         };
+        cfg.apply_process_env();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Apply environment overrides from the real process environment.
+    /// Environment always wins over TOML. Recognised variables:
+    /// `DATABASE_URL` / `DAVBAY_DATABASE_URL` (implies the `postgres`
+    /// backend unless `DAVBAY_BACKEND=memory` is set explicitly),
+    /// `DAVBAY_BACKEND`, `DAVBAY_BIND` / `BIND`, `DAVBAY_BASE_PATH`,
+    /// `DAVBAY_REALM`, and `DAVBAY_SERVICE_TOKEN` / `SERVICE_TOKEN`.
+    /// Empty values are ignored. The in-memory backend remains the
+    /// default only when no database URL is configured anywhere.
+    pub fn apply_process_env(&mut self) {
+        self.apply_env(|key| std::env::var(key).ok());
+    }
+
+    /// Testable core of [`Self::apply_process_env`].
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        let pick = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .filter_map(|k| get(k))
+                .map(|v| v.trim().to_owned())
+                .find(|v| !v.is_empty())
+        };
+        let explicit_backend = pick(&["DAVBAY_BACKEND"]);
+        if let Some(url) = pick(&["DAVBAY_DATABASE_URL", "DATABASE_URL"]) {
+            self.storage.database_url = Some(url);
+            if explicit_backend.is_none() {
+                // A database URL alone must never silently run on memory.
+                self.storage.backend = "postgres".into();
+            }
+        }
+        if let Some(backend) = explicit_backend {
+            self.storage.backend = backend.to_ascii_lowercase();
+        }
+        if let Some(bind) = pick(&["DAVBAY_BIND", "BIND"]) {
+            self.server.bind = bind;
+        }
+        if let Some(base) = pick(&["DAVBAY_BASE_PATH"]) {
+            self.server.base_path = base;
+        }
+        if let Some(realm) = pick(&["DAVBAY_REALM"]) {
+            self.auth.realm = realm;
+        }
+        if let Some(token) = pick(&["DAVBAY_SERVICE_TOKEN", "SERVICE_TOKEN"]) {
+            self.auth.service_token = Some(token);
+        }
     }
 
     /// Validate all configuration invariants at startup.
@@ -215,5 +266,66 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn database_url_env_implies_postgres() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env(env(&[("DATABASE_URL", "postgres://u:p@db:5432/davbay")]));
+        assert_eq!(cfg.storage.backend, "postgres");
+        assert_eq!(
+            cfg.storage.database_url.as_deref(),
+            Some("postgres://u:p@db:5432/davbay")
+        );
+        cfg.validate().expect("valid");
+    }
+
+    #[test]
+    fn explicit_memory_backend_wins_over_database_url() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env(env(&[
+            ("DATABASE_URL", "postgres://u:p@db:5432/davbay"),
+            ("DAVBAY_BACKEND", "memory"),
+        ]));
+        assert_eq!(cfg.storage.backend, "memory");
+    }
+
+    #[test]
+    fn bind_and_service_token_env_override_toml() {
+        let mut cfg = AppConfig::default();
+        cfg.server.bind = "127.0.0.1:8080".into();
+        cfg.apply_env(env(&[
+            ("BIND", "0.0.0.0:8082"),
+            ("SERVICE_TOKEN", "svc-secret"),
+            ("DAVBAY_BASE_PATH", "/dav"),
+        ]));
+        assert_eq!(cfg.server.bind, "0.0.0.0:8082");
+        assert_eq!(cfg.auth.service_token.as_deref(), Some("svc-secret"));
+        // Empty values never clobber.
+        cfg.apply_env(env(&[("DAVBAY_BIND", "  "), ("SERVICE_TOKEN", "")]));
+        assert_eq!(cfg.server.bind, "0.0.0.0:8082");
+        assert_eq!(cfg.auth.service_token.as_deref(), Some("svc-secret"));
+    }
+
+    #[test]
+    fn no_env_keeps_memory_default() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env(env(&[]));
+        assert_eq!(cfg.storage.backend, "memory");
+        assert!(cfg.auth.service_token.is_none());
     }
 }
