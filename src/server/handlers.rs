@@ -549,7 +549,10 @@ pub async fn principal_resource<S: DavStore, A: DavAuthBackend>(
     // fell into Basic auth and always 401'd, leaking DAV data.)
     if method == Method::DELETE && service_token_valid(&state, &headers) {
         return match state.store.delete_principal(&username).await {
-            Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+            Ok(()) => {
+                state.auth.forget_user(&username).await;
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
             Err(StoreError::NotFound) => Ok(StatusCode::NOT_FOUND.into_response()),
             Err(e) => Err(ServerError::from(e)),
         };
@@ -560,6 +563,7 @@ pub async fn principal_resource<S: DavStore, A: DavAuthBackend>(
             return Err(ServerError::Forbidden);
         }
         state.store.delete_principal(&username).await?;
+        state.auth.forget_user(&username).await;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let principal = state.store.get_principal_by_username(&username).await?;

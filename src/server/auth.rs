@@ -67,6 +67,11 @@ pub trait DavAuthBackend: Send + Sync {
             "auth backend does not support credential provisioning".into(),
         ))
     }
+
+    /// Drop any in-memory credential for `username` after principal
+    /// deletion, so a mirrored hash cannot resurrect the account via
+    /// auto-provision on the next login. Default: nothing cached.
+    async fn forget_user(&self, _username: &str) {}
 }
 
 /// Backwards-compatible alias for `DavAuthBackend`.
@@ -216,6 +221,14 @@ impl DavAuthBackend for StaticAuthenticator {
             StoredSecret::Argon2Hash(phc_hash.to_owned()),
         );
         Ok(())
+    }
+
+    async fn forget_user(&self, username: &str) {
+        self.users.write().expect("auth lock").remove(username);
+        self.tokens
+            .write()
+            .expect("auth lock")
+            .retain(|_, user| user != username);
     }
 }
 
@@ -535,6 +548,11 @@ impl<A: DavAuthBackend, B: DavAuthBackend> DavAuthBackend for CompositeAuthBacke
             .set_user_password_hash(username, phc_hash)
             .await;
         primary.or(fallback)
+    }
+
+    async fn forget_user(&self, username: &str) {
+        self.primary.forget_user(username).await;
+        self.fallback.forget_user(username).await;
     }
 }
 
