@@ -1,6 +1,9 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is the latest release and marked unmaintained with no safe upgrade; direct + sqlx dependency, migration tracked separately" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 is the latest release and marked unmaintained with no safe upgrade; migration tracked with chrono" },
+]
 
 [licenses]
 version = 2
