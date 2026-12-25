@@ -12,6 +12,7 @@ keywords = ["caldav", "carddav", "webdav", "icalendar", "vcard"]
 categories = ["web-programming::http-server", "network-programming"]
 exclude = [
     "target/*",
+    "dist/*",
     ".github/*",
     "Dockerfile",
 ]
