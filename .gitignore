@@ -6,3 +6,4 @@ davbay.toml
 .env
 reference/
 tools/__pycache__/
+/dist/
