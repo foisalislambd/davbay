@@ -164,8 +164,8 @@ impl DavStore for MemoryStore {
             .get(username)
             .ok_or(StoreError::NotFound)?;
         let p = guard.principals.get_mut(&id).ok_or(StoreError::NotFound)?;
-        p.display_name = display_name.to_owned();
-        p.email = email.to_owned();
+        display_name.clone_into(&mut p.display_name);
+        email.clone_into(&mut p.email);
         Ok(p.clone())
     }
 

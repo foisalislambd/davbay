@@ -90,13 +90,13 @@ impl StoredSecret {
 
 /// Constant-time byte comparison for service tokens and plain secrets.
 /// Length mismatch still walks the longer input to avoid trivial timing leaks.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u32;
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= u32::from(x ^ y);
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let longest = left.len().max(right.len());
+    for index in 0..longest {
+        let left_byte = left.get(index).copied().unwrap_or(0);
+        let right_byte = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left_byte ^ right_byte);
     }
     diff == 0
 }

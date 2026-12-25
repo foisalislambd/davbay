@@ -206,22 +206,6 @@ async fn main() -> Result<()> {
                     password_hash,
                 },
         } => {
-            let display = display_name.unwrap_or_else(|| username.clone());
-            let email = email.unwrap_or_else(|| {
-                if username.contains('@') {
-                    username.clone()
-                } else {
-                    format!("{username}@{}", cfg.auth.realm)
-                }
-            });
-            let phc = match (password, password_hash) {
-                (Some(pw), _) => Some(hash_password_argon2id(&pw)?),
-                (None, Some(hash)) if hash.starts_with("$argon2") => Some(hash),
-                (None, Some(_)) => {
-                    anyhow::bail!("--password-hash must be an Argon2 PHC string ($argon2...)")
-                }
-                (None, None) => None,
-            };
             async fn provision<S: DavStore>(
                 store: &S,
                 username: &str,
@@ -250,6 +234,22 @@ async fn main() -> Result<()> {
                 }
                 Ok(principal)
             }
+            let display = display_name.unwrap_or_else(|| username.clone());
+            let email = email.unwrap_or_else(|| {
+                if username.contains('@') {
+                    username.clone()
+                } else {
+                    format!("{username}@{}", cfg.auth.realm)
+                }
+            });
+            let phc = match (password, password_hash) {
+                (Some(pw), _) => Some(hash_password_argon2id(&pw)?),
+                (None, Some(hash)) if hash.starts_with("$argon2") => Some(hash),
+                (None, Some(_)) => {
+                    anyhow::bail!("--password-hash must be an Argon2 PHC string ($argon2...)")
+                }
+                (None, None) => None,
+            };
             let base = cfg.server.base_path.trim_end_matches('/');
             if cfg.storage.backend == "postgres" {
                 let db_url = cfg.storage.database_url.as_deref().context(

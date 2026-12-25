@@ -1,4 +1,4 @@
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::NsReader;
 
@@ -210,10 +210,10 @@ pub struct MkcolRequest {
 }
 
 fn resolve_name(
-    reader: &NsReader<&[u8]>,
+    reader: &mut NsReader<&[u8]>,
     e: &BytesStart<'_>,
 ) -> Result<(String, String), XmlError> {
-    let (ns, local) = reader.resolve_element(e.name());
+    let (ns, local) = reader.resolver_mut().resolve_element(e.name());
     let ns_str = match ns {
         ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?.to_owned(),
         ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
@@ -222,12 +222,21 @@ fn resolve_name(
     Ok((ns_str, local_str))
 }
 
+fn text_content(event: &BytesText<'_>) -> Result<String, XmlError> {
+    let decoded = event.xml10_content().map_err(quick_xml::Error::from)?;
+    Ok(quick_xml::escape::unescape(&decoded)
+        .map_err(quick_xml::Error::from)?
+        .into_owned())
+}
+
 fn attr_value(e: &BytesStart<'_>, target: &str) -> Result<Option<String>, XmlError> {
     for attr in e.attributes().with_checks(false) {
         let attr = attr.map_err(|err| XmlError::InvalidStructure(err.to_string()))?;
         let key = std::str::from_utf8(attr.key.as_ref())?;
         if key.eq_ignore_ascii_case(target) {
-            let val = attr.unescape_value()?.into_owned();
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
             return Ok(Some(val));
         }
     }
@@ -353,7 +362,7 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "propfind" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -373,7 +382,7 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local == "propfind" {
                         return Ok(PropfindRequest::AllProp);
@@ -390,7 +399,7 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
                 }
             }
             Event::End(ref e) => {
-                let (ns, local) = reader.resolve_element(e.name());
+                let (ns, local) = reader.resolver_mut().resolve_element(e.name());
                 let ns_str = match &ns {
                     ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
@@ -441,7 +450,7 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "propertyupdate" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -459,7 +468,7 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if in_prop && current_prop.is_none() {
                     let pname = PropertyName::new(ns, local);
                     match mode {
@@ -471,11 +480,11 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if current_prop.is_some() {
-                    current_text.push_str(&e.unescape()?);
+                    current_text.push_str(&text_content(e)?);
                 }
             }
             Event::End(ref e) => {
-                let (ns, local) = reader.resolve_element(e.name());
+                let (ns, local) = reader.resolver_mut().resolve_element(e.name());
                 let ns_str = match &ns {
                     ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
@@ -566,7 +575,7 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if kind == Kind::Unknown {
                     kind = match (ns.as_str(), local.as_str()) {
                         (NS_CALDAV, "calendar-query") => Kind::CalendarQuery,
@@ -670,7 +679,7 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if kind == Kind::Unknown {
                     kind = match (ns.as_str(), local.as_str()) {
                         (NS_DAV, "principal-search-property-set") => {
@@ -753,11 +762,11 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if capture_tag.is_some() {
-                    capture_buf.push_str(&e.unescape()?);
+                    capture_buf.push_str(&text_content(e)?);
                 }
             }
             Event::End(ref e) => {
-                let (ns, local) = reader.resolve_element(e.name());
+                let (ns, local) = reader.resolver_mut().resolve_element(e.name());
                 let ns_str = match &ns {
                     ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
@@ -892,7 +901,7 @@ pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "mkcalendar" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -914,7 +923,7 @@ pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root && local == "mkcalendar" {
                     return Ok(req);
                 }
@@ -926,7 +935,7 @@ pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if capture.is_some() {
-                    text.push_str(&e.unescape()?);
+                    text.push_str(&text_content(e)?);
                 }
             }
             Event::End(_) => {
@@ -969,7 +978,7 @@ pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "mkcol" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -990,7 +999,7 @@ pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root && local == "mkcol" {
                     return Ok(req);
                 }
@@ -1002,7 +1011,7 @@ pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if capture.is_some() {
-                    text.push_str(&e.unescape()?);
+                    text.push_str(&text_content(e)?);
                 }
             }
             Event::End(_) => {
@@ -1043,7 +1052,7 @@ pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "lockinfo" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -1059,7 +1068,7 @@ pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if ns == NS_DAV && local == "shared" {
                     req.scope = XmlLockScope::Shared;
                 } else if ns == NS_DAV && local == "exclusive" {
@@ -1068,11 +1077,11 @@ pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if in_owner {
-                    owner_buf.push_str(&e.unescape()?);
+                    owner_buf.push_str(&text_content(e)?);
                 }
             }
             Event::End(ref e) => {
-                let (ns, local) = reader.resolve_element(e.name());
+                let (ns, local) = reader.resolver_mut().resolve_element(e.name());
                 let ns_str = match &ns {
                     ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
@@ -1119,7 +1128,7 @@ pub fn parse_acl(xml: &[u8]) -> Result<AclRequest, XmlError> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root {
                     if local != "acl" {
                         return Err(XmlError::UnexpectedRoot(local));
@@ -1143,7 +1152,7 @@ pub fn parse_acl(xml: &[u8]) -> Result<AclRequest, XmlError> {
                 }
             }
             Event::Empty(ref e) => {
-                let (ns, local) = resolve_name(&reader, e)?;
+                let (ns, local) = resolve_name(&mut reader, e)?;
                 if !saw_root && local == "acl" {
                     saw_root = true;
                 } else if in_principal && ns == NS_DAV {
@@ -1160,11 +1169,11 @@ pub fn parse_acl(xml: &[u8]) -> Result<AclRequest, XmlError> {
             }
             Event::Text(ref e) => {
                 if in_href {
-                    href_buf.push_str(&e.unescape()?);
+                    href_buf.push_str(&text_content(e)?);
                 }
             }
             Event::End(ref e) => {
-                let (ns, local) = reader.resolve_element(e.name());
+                let (ns, local) = reader.resolver_mut().resolve_element(e.name());
                 let ns_str = match &ns {
                     ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
