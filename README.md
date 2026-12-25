@@ -23,15 +23,32 @@ Available on [crates.io/crates/davbay](https://crates.io/crates/davbay):
 cargo install davbay
 ```
 
-### 2. Run with Docker
+### 2. Run with Docker (production: PostgreSQL + provisioning)
+
+Use the bundled compose example — it wires PostgreSQL persistence and the
+service token the mailox panel uses to provision principals:
 
 ```bash
-docker pull ghcr.io/foisalislambd/davbay:latest
-docker run -d --name davbay \
-  -p 8082:8082 \
-  -v $(pwd)/davbay.example.toml:/etc/davbay/davbay.toml:ro \
-  ghcr.io/foisalislambd/davbay:latest
+cp docker-compose.example.yml docker-compose.yml
+# create .env with POSTGRES_PASSWORD and DAVBAY_SERVICE_TOKEN (never commit it)
+docker compose up -d
+curl http://localhost:8082/health
 ```
+
+Or run the image directly with environment configuration (no TOML needed;
+`DATABASE_URL` alone selects the PostgreSQL backend):
+
+```bash
+docker run -d --name davbay -p 8082:8082 \
+  -e DATABASE_URL=postgres://davbay:secret@db:5432/davbay \
+  -e DAVBAY_BIND=0.0.0.0:8082 \
+  -e DAVBAY_SERVICE_TOKEN=change-me-strong-random \
+  ghcr.io/foisalislambd/davbay:latest serve
+```
+
+Without `DATABASE_URL` davbay runs on the in-memory backend (development
+only: data and principals vanish on restart, and DAV requests 401 until a
+principal exists).
 
 Verify health:
 
@@ -48,6 +65,31 @@ cargo build --release
 ./target/release/davbay --help
 ```
 
+## Provisioning principals (mailox panel / service API)
+
+Set `DAVBAY_SERVICE_TOKEN` (or `SERVICE_TOKEN`) to a strong random secret.
+It guards the admin API with a constant-time Bearer check; without it the
+admin API is disabled (404) and `/metrics` is unauthenticated, so bind
+privately in that case.
+
+```bash
+# Create (or idempotently update) a principal with default calendar +
+# contacts collections. Password is stored only as an Argon2id hash;
+# a pre-computed "password_hash" ($argon2...) is also accepted.
+curl -X POST http://localhost:8082/admin/principals \
+  -H "Authorization: Bearer $DAVBAY_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","email":"alice@example.com","display_name":"Alice","password":"strong-passphrase"}'
+
+curl http://localhost:8082/admin/health -H "Authorization: Bearer $DAVBAY_SERVICE_TOKEN"
+curl -I http://localhost:8082/.well-known/caldav   # 301 -> /dav/
+```
+
+Re-posting the same username returns `200` with `"created": false` and
+updates display name/email/password when supplied. A principal whose
+account authenticates (bootstrap/static/shared auth) but has no DAV row
+yet is also auto-provisioned with default collections on first login.
+
 ## Easy Usage & Configuration Guide
 
 Copy the example configuration file:
@@ -55,6 +97,12 @@ Copy the example configuration file:
 ```bash
 cp davbay.example.toml davbay.toml
 ```
+
+Environment variables override TOML: `DATABASE_URL` /
+`DAVBAY_DATABASE_URL` (implies `backend = "postgres"` unless
+`DAVBAY_BACKEND=memory` is set explicitly), `DAVBAY_BIND` / `BIND`,
+`DAVBAY_BASE_PATH`, `DAVBAY_REALM`, and `DAVBAY_SERVICE_TOKEN` /
+`SERVICE_TOKEN`.
 
 Minimal `davbay.toml`:
 
@@ -69,6 +117,7 @@ max_connections = 16
 
 [auth]
 realm = "davbay"
+# Prefer DAVBAY_SERVICE_TOKEN env over putting the token in TOML.
 
 [[principals]]
 username = "alice"
@@ -87,8 +136,9 @@ davbay --config davbay.toml serve --bind 0.0.0.0:8082
 # Hash a password with Argon2id for davbay.toml
 davbay hash-password "strong-passphrase"
 
-# Provision a user principal with default calendar & contacts collections
-davbay --config davbay.toml principal create --username alice --email alice@example.com --display-name "Alice"
+# Provision a principal (honours --config / DATABASE_URL; idempotent;
+# --password stored only as Argon2id hash; memory backend warns ephemeral)
+davbay --config davbay.toml principal create --username alice --email alice@example.com --display-name "Alice" --password "strong-passphrase"
 
 # Print the embedded PostgreSQL SQL migration
 davbay migration
@@ -102,6 +152,9 @@ davbay migration
 | `/.well-known/caldav` | Automatic CalDAV client discovery |
 | `/.well-known/carddav` | Automatic CardDAV client discovery |
 | `GET /health` | Liveness health check |
+| `POST /admin/principals` | Service-token principal provisioning (idempotent) |
+| `GET /admin/health` | Service-token detail health (backend, principal count) |
+| `GET /metrics` | Prometheus metrics (service token required when configured) |
 
 ## The Mailox Suite
 

@@ -25,6 +25,7 @@ struct SyncLogEntry {
 struct Inner {
     principals: HashMap<Uuid, Principal>,
     principals_by_username: HashMap<String, Uuid>,
+    password_hashes: HashMap<String, String>,
     collections: HashMap<Uuid, Collection>,
     objects: HashMap<(Uuid, String), DavObject>,
     sync_log: HashMap<Uuid, Vec<SyncLogEntry>>,
@@ -149,6 +150,46 @@ impl DavStore for MemoryStore {
         let mut list: Vec<Principal> = guard.principals.values().cloned().collect();
         list.sort_by(|a, b| a.username.cmp(&b.username));
         Ok(list)
+    }
+
+    async fn update_principal(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<Principal, StoreError> {
+        let mut guard = self.inner.write().await;
+        let id = *guard
+            .principals_by_username
+            .get(username)
+            .ok_or(StoreError::NotFound)?;
+        let p = guard.principals.get_mut(&id).ok_or(StoreError::NotFound)?;
+        p.display_name = display_name.to_owned();
+        p.email = email.to_owned();
+        Ok(p.clone())
+    }
+
+    async fn set_principal_password_hash(
+        &self,
+        username: &str,
+        phc_hash: &str,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.inner.write().await;
+        if !guard.principals_by_username.contains_key(username) {
+            return Err(StoreError::NotFound);
+        }
+        guard
+            .password_hashes
+            .insert(username.to_owned(), phc_hash.to_owned());
+        Ok(())
+    }
+
+    async fn get_principal_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let guard = self.inner.read().await;
+        Ok(guard.password_hashes.get(username).cloned())
     }
 
     async fn create_collection(&self, input: NewCollection) -> Result<Collection, StoreError> {
@@ -470,18 +511,31 @@ impl DavStore for MemoryStore {
 
         match since_token {
             None => {
+                // Per-object last-modified revision from the sync log so a
+                // truncated (limit) initial sync can resume from the last
+                // returned token instead of skipping the remainder.
+                let mut latest_rev: HashMap<String, u64> = HashMap::new();
+                if let Some(entries) = guard.sync_log.get(&collection_id) {
+                    for entry in entries {
+                        latest_rev.insert(entry.href_name.clone(), entry.sync_token);
+                    }
+                }
                 let mut changes: Vec<SyncChange> = guard
                     .objects
                     .iter()
                     .filter(|((cid, _), _)| *cid == collection_id)
                     .map(|((_, href), obj)| SyncChange {
-                        sync_token: current,
+                        sync_token: latest_rev.get(href).copied().unwrap_or(current),
                         href_name: href.clone(),
                         deleted: false,
                         object: Some(obj.clone()),
                     })
                     .collect();
-                changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+                changes.sort_by(|a, b| {
+                    a.sync_token
+                        .cmp(&b.sync_token)
+                        .then_with(|| a.href_name.cmp(&b.href_name))
+                });
                 Ok((current, changes))
             }
             Some(since) => {
@@ -520,7 +574,11 @@ impl DavStore for MemoryStore {
                         }
                     })
                     .collect();
-                changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+                changes.sort_by(|a, b| {
+                    a.sync_token
+                        .cmp(&b.sync_token)
+                        .then_with(|| a.href_name.cmp(&b.href_name))
+                });
                 Ok((current, changes))
             }
         }

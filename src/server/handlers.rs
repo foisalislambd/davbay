@@ -24,11 +24,15 @@ use crate::xml::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
-use crate::server::auth::{parse_authorization_header, DavAuthBackend};
+use crate::server::auth::{
+    constant_time_eq, hash_password_argon2id, parse_authorization_header, AuthCredentials,
+    DavAuthBackend,
+};
 use crate::server::error::ServerError;
 use crate::server::imip::ImipMessage;
 use crate::server::props;
 use crate::server::AppState;
+use crate::store::StoreError;
 
 const DAV_CAPABILITIES: &str =
     "1, 2, 3, calendar-access, addressbook, calendar-auto-schedule, calendar-proxy, access-control, sync-collection, extended-mkcol";
@@ -43,8 +47,66 @@ pub async fn healthz() -> impl IntoResponse {
     }))
 }
 
-/// Prometheus `/metrics` endpoint exposing DAV request, lock, item, scheduling, and auth counters.
-pub async fn metrics<S, A>(State(state): State<Arc<AppState<S, A>>>) -> Response {
+/// Check the configured service token against `Authorization: Bearer <token>`
+/// or `X-Service-Token: <token>` using a constant-time comparison.
+/// Returns `Ok(())` only when a non-empty token is configured and matches;
+/// `Err(404)` when the admin API is disabled, `Err(401)` on mismatch.
+fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = state
+        .config
+        .service_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "admin api disabled"})),
+        )
+            .into_response());
+    };
+    let presented = headers
+        .get("x-service-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or_else(|| match parse_authorization_header(headers) {
+            Some(AuthCredentials::Bearer { token }) => Some(token),
+            _ => None,
+        });
+    match presented {
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => {
+            state.metrics.inc_auth_failures();
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid or missing service token"})),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            Err(resp)
+        }
+    }
+}
+
+/// Prometheus `/metrics` endpoint. When a service token is configured it is
+/// required here too; without one, bind davbay to a private interface only.
+pub async fn metrics<S, A>(
+    State(state): State<Arc<AppState<S, A>>>,
+    headers: HeaderMap,
+) -> Response {
+    if state
+        .config
+        .service_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        if let Err(resp) = check_service_token(&state, &headers) {
+            return resp;
+        }
+    }
     let body = state.metrics.render_prometheus();
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
@@ -106,22 +168,221 @@ async fn authenticate_principal<S: DavStore, A: DavAuthBackend>(
             realm: state.config.realm.clone(),
         });
     };
-    let Some(username) = state.auth.authenticate(creds).await? else {
+    let Some(username) = state.auth.authenticate(creds.clone()).await? else {
         state.metrics.inc_auth_failures();
         return Err(ServerError::Unauthorized {
             realm: state.config.realm.clone(),
         });
     };
-    state
-        .store
-        .get_principal_by_username(&username)
-        .await
-        .map_err(|_| {
-            state.metrics.inc_auth_failures();
-            ServerError::Unauthorized {
-                realm: state.config.realm.clone(),
+    match state.store.get_principal_by_username(&username).await {
+        Ok(principal) => Ok(principal),
+        Err(StoreError::NotFound) if state.config.auto_provision => {
+            // First successful login for an account the panel never
+            // provisioned: create the principal + default collections
+            // instead of locking the user out with 401 forever.
+            let email = if username.contains('@') {
+                username.clone()
+            } else {
+                format!("{username}@{}", state.config.realm)
+            };
+            let provisioned = state
+                .store
+                .provision_principal_with_defaults(&username, &username, &email)
+                .await;
+            let principal = match provisioned {
+                Ok(p) => p,
+                // Lost a race with a concurrent first login / provisioning.
+                Err(StoreError::AlreadyExists) => {
+                    let p = state
+                        .store
+                        .get_principal_by_username(&username)
+                        .await
+                        .map_err(ServerError::from)?;
+                    state.store.ensure_default_collections(&p).await?;
+                    p
+                }
+                Err(e) => return Err(ServerError::from(e)),
+            };
+            // Persist the just-verified Basic password as an Argon2id hash
+            // so later logins work from the database alone.
+            if let AuthCredentials::Basic { password, .. } = &creds {
+                if let Ok(phc) = hash_password_argon2id(password) {
+                    let _ = state
+                        .store
+                        .set_principal_password_hash(&username, &phc)
+                        .await;
+                }
             }
-        })
+            tracing::info!(username = %username, "auto-provisioned principal on first login");
+            Ok(principal)
+        }
+        Err(_) => {
+            state.metrics.inc_auth_failures();
+            Err(ServerError::Unauthorized {
+                realm: state.config.realm.clone(),
+            })
+        }
+    }
+}
+
+/// `GET /admin/health` — service-token guarded detail health (backend,
+/// principal count, whether the admin API is enabled).
+pub async fn admin_health<S: DavStore, A: DavAuthBackend>(
+    State(state): State<Arc<AppState<S, A>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_service_token(&state, &headers) {
+        return resp;
+    }
+    let principals = state.store.list_principals().await.map(|p| p.len()).ok();
+    Json(json!({
+        "status": "ok",
+        "service": "davbay",
+        "backend": state.config.backend,
+        "base_path": state.config.base_path,
+        "principals": principals,
+    }))
+    .into_response()
+}
+
+/// `POST /admin/principals` — service-token guarded, idempotent principal
+/// provisioning for the mailox panel. Body (JSON): `username` (required),
+/// `email`, `display_name`, and `password` (plaintext, hashed with Argon2id)
+/// or `password_hash` (pre-computed `$argon2...` PHC). Creating requires a
+/// password/hash; re-posting an existing username returns it (200) and
+/// updates display name/email/password when supplied. Default calendar and
+/// contacts collections are ensured either way.
+pub async fn admin_create_principal<S: DavStore, A: DavAuthBackend>(
+    State(state): State<Arc<AppState<S, A>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_service_token(&state, &headers) {
+        return resp;
+    }
+    let bad = |msg: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return bad("request body must be a JSON object");
+    };
+    let field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let Some(username) = field("username") else {
+        return bad("username is required");
+    };
+    if username.contains('/') || username.contains("..") || username.contains('\0') {
+        return bad("username contains illegal characters");
+    }
+    let email = field("email").unwrap_or_else(|| {
+        if username.contains('@') {
+            username.clone()
+        } else {
+            format!("{username}@{}", state.config.realm)
+        }
+    });
+    let display_name = field("display_name").unwrap_or_else(|| username.clone());
+    let phc = match (field("password"), field("password_hash")) {
+        (Some(password), _) => match hash_password_argon2id(&password) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        },
+        (None, Some(hash)) if hash.starts_with("$argon2") => Some(hash),
+        (None, Some(_)) => return bad("password_hash must be an Argon2 PHC string ($argon2...)"),
+        (None, None) => None,
+    };
+
+    let existing = state.store.get_principal_by_username(&username).await;
+    let (principal, created) = match existing {
+        Ok(p) => {
+            let p = if p.display_name != display_name || p.email != email {
+                match state
+                    .store
+                    .update_principal(&username, &display_name, &email)
+                    .await
+                {
+                    Ok(updated) => updated,
+                    Err(_) => p,
+                }
+            } else {
+                p
+            };
+            (p, false)
+        }
+        Err(StoreError::NotFound) => {
+            if phc.is_none() {
+                return bad("password or password_hash is required when creating a principal");
+            }
+            match state
+                .store
+                .provision_principal_with_defaults(&username, &display_name, &email)
+                .await
+            {
+                Ok(p) => (p, true),
+                Err(StoreError::AlreadyExists) => {
+                    match state.store.get_principal_by_username(&username).await {
+                        Ok(p) => (p, false),
+                        Err(e) => return ServerError::from(e).into_response(),
+                    }
+                }
+                Err(e) => return ServerError::from(e).into_response(),
+            }
+        }
+        Err(e) => return ServerError::from(e).into_response(),
+    };
+
+    if let Err(e) = state.store.ensure_default_collections(&principal).await {
+        return ServerError::from(e).into_response();
+    }
+    if let Some(hash) = &phc {
+        // Persist in the store (Postgres password_hash) and in the auth
+        // backend so Basic login works immediately in every mode.
+        let stored = state
+            .store
+            .set_principal_password_hash(&username, hash)
+            .await;
+        let authed = state.auth.set_user_password_hash(&username, hash).await;
+        if stored.is_err() && authed.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to persist password hash"})),
+            )
+                .into_response();
+        }
+    }
+
+    let base = state.config.base_path.trim_end_matches('/');
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "id": principal.id,
+            "username": principal.username,
+            "display_name": principal.display_name,
+            "email": principal.email,
+            "created": created,
+            "principal_href": format!("{base}/principals/{}/", principal.username),
+            "calendar_home": format!("{base}/calendars/{}/", principal.username),
+            "addressbook_home": format!("{base}/addressbooks/{}/", principal.username),
+            "default_calendar": format!("{base}/calendars/{}/default/", principal.username),
+            "default_addressbook": format!("{base}/addressbooks/{}/contacts/", principal.username),
+        })),
+    )
+        .into_response()
 }
 
 async fn ensure_privilege<S: DavStore>(
@@ -1071,8 +1332,28 @@ async fn handle_report<S: DavStore>(
                 }
             };
             let (current_rev, mut changes) = store.changes_since(col.id, since).await?;
+            // RFC 6578 limit: when truncating, the returned sync-token must
+            // be the revision of the last returned change, not the current
+            // revision, or the client would skip the truncated changes
+            // forever. Changes are sorted by revision (see DavStore).
+            let mut return_rev = current_rev;
             if let Some(max) = limit {
-                changes.truncate(max);
+                if changes.len() > max {
+                    if max == 0 {
+                        return_rev = since.unwrap_or(0);
+                    } else {
+                        let last = changes[max - 1].sync_token;
+                        let next_same = changes[max].sync_token == last;
+                        // Same-revision remainder would be skipped by
+                        // `last`; step back one so it is replayed.
+                        return_rev = if next_same {
+                            last.saturating_sub(1)
+                        } else {
+                            last
+                        };
+                    }
+                    changes.truncate(max);
+                }
             }
             let prop_req = if req_props.is_empty() {
                 PropfindRequest::AllProp
@@ -1095,7 +1376,7 @@ async fn handle_report<S: DavStore>(
                     ));
                 }
             }
-            let ms = Multistatus::new(responses).with_sync_token(format_sync_token(current_rev));
+            let ms = Multistatus::new(responses).with_sync_token(format_sync_token(return_rev));
             multistatus_response(&ms)
         }
         ReportRequest::PrincipalPropertySearch { .. }

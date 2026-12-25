@@ -25,6 +25,39 @@ pub trait DavStore: Send + Sync {
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError>;
     async fn search_principals(&self, query: &str) -> Result<Vec<Principal>, StoreError>;
 
+    /// Update display name / email of an existing principal (idempotent
+    /// re-provisioning from the panel). Default: unsupported.
+    async fn update_principal(
+        &self,
+        _username: &str,
+        _display_name: &str,
+        _email: &str,
+    ) -> Result<Principal, StoreError> {
+        Err(StoreError::Internal(
+            "update_principal not supported by this store".into(),
+        ))
+    }
+
+    /// Persist an Argon2id PHC password hash for a principal
+    /// (`dav_principals.password_hash` on Postgres). Default: unsupported.
+    async fn set_principal_password_hash(
+        &self,
+        _username: &str,
+        _phc_hash: &str,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Internal(
+            "set_principal_password_hash not supported by this store".into(),
+        ))
+    }
+
+    /// Read back the stored Argon2id PHC hash, if any. Default: none.
+    async fn get_principal_password_hash(
+        &self,
+        _username: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+
     /// Convenience helper: create a principal along with default `default` calendar and
     /// `contacts` address book collections.
     async fn provision_principal_with_defaults(
@@ -40,30 +73,39 @@ pub trait DavStore: Send + Sync {
                 email: email.to_owned(),
             })
             .await?;
-
-        self.create_collection(NewCollection {
-            owner_id: principal.id,
-            kind: CollectionKind::Calendar,
-            slug: "default".into(),
-            display_name: "Personal".into(),
-            description: Some("Default personal calendar".into()),
-            color: Some("#0E61B9FF".into()),
-            supported_components: vec!["VEVENT".into(), "VTODO".into()],
-        })
-        .await?;
-
-        self.create_collection(NewCollection {
-            owner_id: principal.id,
-            kind: CollectionKind::Addressbook,
-            slug: "contacts".into(),
-            display_name: "Contacts".into(),
-            description: Some("Default address book".into()),
-            color: None,
-            supported_components: Vec::new(),
-        })
-        .await?;
-
+        self.ensure_default_collections(&principal).await?;
         Ok(principal)
+    }
+
+    /// Idempotently create the default `default` calendar and `contacts`
+    /// address book if missing (safe on re-provision / auto-provision races).
+    async fn ensure_default_collections(&self, principal: &Principal) -> Result<(), StoreError> {
+        for input in [
+            NewCollection {
+                owner_id: principal.id,
+                kind: CollectionKind::Calendar,
+                slug: "default".into(),
+                display_name: "Personal".into(),
+                description: Some("Default personal calendar".into()),
+                color: Some("#0E61B9FF".into()),
+                supported_components: vec!["VEVENT".into(), "VTODO".into()],
+            },
+            NewCollection {
+                owner_id: principal.id,
+                kind: CollectionKind::Addressbook,
+                slug: "contacts".into(),
+                display_name: "Contacts".into(),
+                description: Some("Default address book".into()),
+                color: None,
+                supported_components: Vec::new(),
+            },
+        ] {
+            match self.create_collection(input).await {
+                Ok(_) | Err(StoreError::AlreadyExists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     // -- Collections --

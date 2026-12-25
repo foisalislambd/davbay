@@ -1,5 +1,3 @@
-mod config;
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +16,7 @@ use davbay::store::{
     SECOND_MIGRATION_SQL,
 };
 
-use crate::config::{AppConfig, BootstrapPrincipal};
+use davbay::config::{AppConfig, BootstrapPrincipal};
 
 /// `davbay` — standalone CalDAV, CardDAV, and WebDAV Sync server for the Mailox suite.
 #[derive(Debug, Parser)]
@@ -57,13 +55,22 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum PrincipalAction {
     /// Provision a principal with default calendar and contacts collections.
+    /// Honours `--config` / `DATABASE_URL`: with the postgres backend the
+    /// principal (and Argon2id password hash) is persisted; with the memory
+    /// backend it is ephemeral and a warning is printed. Idempotent.
     Create {
         #[arg(long)]
         username: String,
         #[arg(long)]
-        email: String,
+        email: Option<String>,
         #[arg(long)]
         display_name: Option<String>,
+        /// Plaintext password, stored only as an Argon2id hash.
+        #[arg(long, env = "DAVBAY_PRINCIPAL_PASSWORD")]
+        password: Option<String>,
+        /// Pre-computed Argon2id PHC hash (alternative to --password).
+        #[arg(long)]
+        password_hash: Option<String>,
     },
 }
 
@@ -104,6 +111,18 @@ async fn bootstrap_principals<S: DavStore>(
             }
             info!(username = %p.username, "provisioned bootstrap principal");
         }
+        // Persist the bootstrap password as an Argon2id hash in the store
+        // (dav_principals.password_hash on Postgres) so removing the TOML
+        // entry later does not lock the user out. TOML is authoritative:
+        // changing the password there updates the stored hash on startup.
+        let phc = if p.password.starts_with("$argon2") {
+            p.password.clone()
+        } else {
+            hash_password_argon2id(&p.password)?
+        };
+        if let Err(e) = store.set_principal_password_hash(&p.username, &phc).await {
+            tracing::warn!(username = %p.username, error = %e, "could not persist bootstrap password hash");
+        }
         auth = auth.with_user(p.username.clone(), p.password.clone());
     }
     Ok(auth)
@@ -128,7 +147,19 @@ async fn main() -> Result<()> {
                 realm: cfg.auth.realm.clone(),
                 max_body_bytes: cfg.server.max_body_bytes,
                 request_timeout: Duration::from_secs(cfg.server.request_timeout_secs),
+                service_token: cfg.auth.service_token.clone(),
+                backend: cfg.storage.backend.clone(),
+                auto_provision: true,
             };
+            if server_cfg
+                .service_token
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+            {
+                tracing::warn!(
+                    "no DAVBAY_SERVICE_TOKEN/SERVICE_TOKEN set: /admin/* disabled and /metrics unauthenticated (bind privately)"
+                );
+            }
 
             let listener = TcpListener::bind(&bind_addr)
                 .await
@@ -171,17 +202,81 @@ async fn main() -> Result<()> {
                     username,
                     email,
                     display_name,
+                    password,
+                    password_hash,
                 },
         } => {
-            let store = InMemoryDavStore::new();
             let display = display_name.unwrap_or_else(|| username.clone());
-            let created = store
-                .provision_principal_with_defaults(&username, &display, &email)
-                .await?;
-            println!(
-                "Principal created: id={} username={} email={} (default calendar: /dav/calendars/{}/default/, contacts: /dav/addressbooks/{}/contacts/)",
-                created.id, created.username, created.email, created.username, created.username
-            );
+            let email = email.unwrap_or_else(|| {
+                if username.contains('@') {
+                    username.clone()
+                } else {
+                    format!("{username}@{}", cfg.auth.realm)
+                }
+            });
+            let phc = match (password, password_hash) {
+                (Some(pw), _) => Some(hash_password_argon2id(&pw)?),
+                (None, Some(hash)) if hash.starts_with("$argon2") => Some(hash),
+                (None, Some(_)) => {
+                    anyhow::bail!("--password-hash must be an Argon2 PHC string ($argon2...)")
+                }
+                (None, None) => None,
+            };
+            async fn provision<S: DavStore>(
+                store: &S,
+                username: &str,
+                display: &str,
+                email: &str,
+                phc: Option<&str>,
+            ) -> Result<davbay::store::Principal> {
+                let principal = match store.get_principal_by_username(username).await {
+                    Ok(existing) => {
+                        let updated = store
+                            .update_principal(username, display, email)
+                            .await
+                            .unwrap_or(existing);
+                        store.ensure_default_collections(&updated).await?;
+                        updated
+                    }
+                    Err(StoreError::NotFound) => {
+                        store
+                            .provision_principal_with_defaults(username, display, email)
+                            .await?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some(hash) = phc {
+                    store.set_principal_password_hash(username, hash).await?;
+                }
+                Ok(principal)
+            }
+            let base = cfg.server.base_path.trim_end_matches('/');
+            if cfg.storage.backend == "postgres" {
+                let db_url = cfg.storage.database_url.as_deref().context(
+                    "storage.database_url / DATABASE_URL is required for postgres backend",
+                )?;
+                let store = PgDavStore::connect(db_url, cfg.storage.max_connections)
+                    .await
+                    .context("failed to connect to PostgreSQL")?;
+                store.migrate().await.context("failed to run migrations")?;
+                let created =
+                    provision(&store, &username, &display, &email, phc.as_deref()).await?;
+                println!(
+                    "Principal provisioned (postgres): id={} username={} email={} (default calendar: {base}/calendars/{}/default/, contacts: {base}/addressbooks/{}/contacts/)",
+                    created.id, created.username, created.email, created.username, created.username
+                );
+            } else {
+                eprintln!(
+                    "warning: storage backend is 'memory' (no DATABASE_URL): principal is ephemeral and will not persist or be visible to a running server"
+                );
+                let store = InMemoryDavStore::new();
+                let created =
+                    provision(&store, &username, &display, &email, phc.as_deref()).await?;
+                println!(
+                    "Principal provisioned (memory, ephemeral): id={} username={} email={} (default calendar: {base}/calendars/{}/default/, contacts: {base}/addressbooks/{}/contacts/)",
+                    created.id, created.username, created.email, created.username, created.username
+                );
+            }
         }
         Commands::Migration => {
             print!(
