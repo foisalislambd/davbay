@@ -261,12 +261,89 @@ pub fn hash_bearer_token(raw_token: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PgAuthBackend {
     pool: PgPool,
+    /// Optional mailox control-plane pool (read-only): mailbox password
+    /// and `dav` app passwords from `mailboxes` / `app_passwords`.
+    mailox_pool: Option<PgPool>,
 }
 
 impl PgAuthBackend {
     /// Create a new `PgAuthBackend` sharing an existing `sqlx::PgPool`.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            mailox_pool: None,
+        }
+    }
+
+    /// Also accept mailox mailbox credentials / app passwords (see
+    /// `DAVBAY_MAILOX_DATABASE_URL`). The pool is only ever read.
+    pub fn with_mailox_pool(mut self, mailox_pool: PgPool) -> Self {
+        self.mailox_pool = Some(mailox_pool);
+        self
+    }
+
+    /// Mailbox gate + credential check against the mailox database.
+    ///
+    /// Returns `Some(true)` when the mailbox exists, is active, has DAV
+    /// access, and `password` matches the mailbox password or an active
+    /// `dav` app password; `Some(false)` when the mailbox exists but is
+    /// inactive, DAV-disabled, or the credential matches neither the
+    /// mailbox password nor an app password (hard deny: mailox is
+    /// authoritative for its mailboxes, so a stale principal hash left
+    /// over from before a panel password change must not keep working);
+    /// `None` when there is no mailox pool, no such mailbox, or the
+    /// lookup failed (standalone principals must keep working if the
+    /// mailox database is unreachable).
+    async fn mailox_authenticate(&self, username: &str, password: &str) -> Option<bool> {
+        let pool = self.mailox_pool.as_ref()?;
+        let row = sqlx::query(
+            "SELECT password_hash, active, dav_access FROM mailboxes WHERE username = $1",
+        )
+        .bind(username)
+        .fetch_optional(pool)
+        .await;
+        let row = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "mailox mailbox lookup failed; falling back to principal auth");
+                return None;
+            }
+        };
+        let active: bool = row.try_get("active").unwrap_or(false);
+        let dav_access: bool = row.try_get("dav_access").unwrap_or(false);
+        if !active || !dav_access {
+            return Some(false);
+        }
+        if let Ok(phc) = row.try_get::<String, _>("password_hash") {
+            if verify_password_argon2id(password, &phc) {
+                return Some(true);
+            }
+        }
+        // App passwords: Argon2id PHC in `app_passwords`, protocol-scoped.
+        let hashes = sqlx::query(
+            "SELECT password_hash FROM app_passwords
+             WHERE mailbox_username = $1 AND active AND 'dav' = ANY(protocols)",
+        )
+        .bind(username)
+        .fetch_all(pool)
+        .await;
+        match hashes {
+            Ok(rows) => {
+                for r in rows {
+                    if let Ok(phc) = r.try_get::<String, _>("password_hash") {
+                        if verify_password_argon2id(password, &phc) {
+                            return Some(true);
+                        }
+                    }
+                }
+                Some(false)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "mailox app-password lookup failed");
+                None
+            }
+        }
     }
 
     /// Hash `plaintext_password` with Argon2id and store it on `dav_principals.password_hash`.
@@ -340,6 +417,20 @@ impl DavAuthBackend for PgAuthBackend {
     async fn authenticate(&self, creds: AuthCredentials) -> Result<Option<String>, AuthError> {
         match creds {
             AuthCredentials::Basic { username, password } => {
+                // Mailbox/principal usernames are full addresses stored
+                // lower-case; clients may send any case.
+                let username = username.trim().to_ascii_lowercase();
+                // Mailox gate first when configured: an inactive or
+                // DAV-disabled mailbox is denied even if a stale
+                // principal hash still matches, and a matching mailbox
+                // password / app password authenticates even when the
+                // principal was never provisioned (the handler then
+                // auto-provisions it).
+                match self.mailox_authenticate(&username, &password).await {
+                    Some(true) => return Ok(Some(username)),
+                    Some(false) => return Ok(None),
+                    None => {}
+                }
                 let row =
                     sqlx::query("SELECT password_hash FROM dav_principals WHERE username = $1")
                         .bind(&username)
@@ -347,15 +438,14 @@ impl DavAuthBackend for PgAuthBackend {
                         .await
                         .map_err(|e| AuthError::Backend(e.to_string()))?;
 
-                let Some(row) = row else {
-                    return Ok(None);
-                };
-                let hash: Option<String> = row
-                    .try_get("password_hash")
-                    .map_err(|e| AuthError::Backend(e.to_string()))?;
-                if let Some(phc) = hash {
-                    if verify_password_argon2id(&password, &phc) {
-                        return Ok(Some(username));
+                if let Some(row) = row {
+                    let hash: Option<String> = row
+                        .try_get("password_hash")
+                        .map_err(|e| AuthError::Backend(e.to_string()))?;
+                    if let Some(phc) = hash {
+                        if verify_password_argon2id(&password, &phc) {
+                            return Ok(Some(username));
+                        }
                     }
                 }
                 // Also allow Basic app-password authentication where password is a valid token.

@@ -33,6 +33,11 @@ realm = "davbay"
 # Prefer DAVBAY_SERVICE_TOKEN / SERVICE_TOKEN env. Without a token the
 # admin API is disabled and /metrics is unauthenticated (bind privately).
 # service_token = "change-me-strong-random"
+# Optional mailox control-plane database (read-only): HTTP Basic then
+# also accepts mailbox passwords and `dav` app passwords from mailox,
+# and inactive/DAV-disabled mailboxes are denied. Prefer the
+# DAVBAY_MAILOX_DATABASE_URL env var.
+# mailox_database_url = "postgres://mailox:change-me@postgres:5432/mailox"
 # Optional static bearer tokens mapped to usernames (for automation/tests).
 # [auth.bearer_tokens]
 # "dev-token-change-me" = "alice"

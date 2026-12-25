@@ -267,6 +267,20 @@ impl DavStore for PgDavStore {
         row_to_principal(&row)
     }
 
+    async fn delete_principal(&self, username: &str) -> Result<(), StoreError> {
+        // Child rows (collections/objects, ACLs, auth tokens, schedule
+        // messages, locks) cascade via ON DELETE CASCADE foreign keys.
+        let res = sqlx::query("DELETE FROM dav_principals WHERE username = $1")
+            .bind(username)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn set_principal_password_hash(
         &self,
         username: &str,

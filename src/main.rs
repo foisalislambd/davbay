@@ -179,7 +179,29 @@ async fn main() -> Result<()> {
                     .await
                     .context("failed to run PostgreSQL migrations")?;
                 let static_auth = bootstrap_principals(&store, &cfg.principals, auth).await?;
-                let pg_auth = PgAuthBackend::new(store.pool().clone());
+                let mut pg_auth = PgAuthBackend::new(store.pool().clone());
+                if let Some(mailox_url) = cfg
+                    .auth
+                    .mailox_database_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    // Lazy pool: davbay must still start (principal auth)
+                    // if the mailox database is briefly unreachable.
+                    match sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(4)
+                        .connect_lazy(mailox_url)
+                    {
+                        Ok(mailox_pool) => {
+                            pg_auth = pg_auth.with_mailox_pool(mailox_pool);
+                            info!("mailbox/app-password auth via mailox database enabled");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "invalid DAVBAY_MAILOX_DATABASE_URL; mailbox/app-password auth disabled");
+                        }
+                    }
+                }
                 let combined_auth = CompositeAuthBackend::new(pg_auth, static_auth);
                 let router = build_router(AppState::new(store, combined_auth, server_cfg));
                 info!(addr = %bind_addr, backend = "postgres", "davbay listening");

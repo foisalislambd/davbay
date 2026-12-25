@@ -51,7 +51,9 @@ pub async fn healthz() -> impl IntoResponse {
 /// or `X-Service-Token: <token>` using a constant-time comparison.
 /// Returns `Ok(())` only when a non-empty token is configured and matches;
 /// `Err(404)` when the admin API is disabled, `Err(401)` on mismatch.
-fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Result<(), Response> {
+/// True only when a non-empty service token is configured and the
+/// request presents it via `X-Service-Token` or `Authorization: Bearer`.
+fn service_token_valid<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> bool {
     let Some(expected) = state
         .config
         .service_token
@@ -59,11 +61,7 @@ fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Res
         .map(str::trim)
         .filter(|t| !t.is_empty())
     else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "admin api disabled"})),
-        )
-            .into_response());
+        return false;
     };
     let presented = headers
         .get("x-service-token")
@@ -75,9 +73,27 @@ fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Res
             Some(AuthCredentials::Bearer { token }) => Some(token),
             _ => None,
         });
-    match presented {
-        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => {
+    matches!(presented, Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
+
+fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Result<(), Response> {
+    if state
+        .config
+        .service_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "admin api disabled"})),
+        )
+            .into_response());
+    }
+    match service_token_valid(state, headers) {
+        true => Ok(()),
+        false => {
             state.metrics.inc_auth_failures();
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
@@ -162,6 +178,51 @@ async fn authenticate_principal<S: DavStore, A: DavAuthBackend>(
     state: &AppState<S, A>,
     headers: &HeaderMap,
 ) -> Result<Principal, ServerError> {
+    // Trusted service impersonation (mailox webmail proxy): the panel
+    // has already authenticated the mailbox session, so it forwards
+    // DAV calls with the shared service token plus the principal it
+    // acts for. The public edge proxy strips both headers from client
+    // requests; without the exact token this path never triggers.
+    if let Some(username) = headers
+        .get("x-davbay-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && !v.contains('/') && !v.contains(".."))
+    {
+        if service_token_valid(state, headers) {
+            return match state.store.get_principal_by_username(&username).await {
+                Ok(principal) => {
+                    let _ = state.store.ensure_default_collections(&principal).await;
+                    Ok(principal)
+                }
+                Err(StoreError::NotFound) if state.config.auto_provision => {
+                    let email = if username.contains('@') {
+                        username.clone()
+                    } else {
+                        format!("{username}@{}", state.config.realm)
+                    };
+                    match state
+                        .store
+                        .provision_principal_with_defaults(&username, &username, &email)
+                        .await
+                    {
+                        Ok(principal) => Ok(principal),
+                        Err(StoreError::AlreadyExists) => state
+                            .store
+                            .get_principal_by_username(&username)
+                            .await
+                            .map_err(ServerError::from),
+                        Err(e) => Err(ServerError::from(e)),
+                    }
+                }
+                Err(e) => Err(ServerError::from(e)),
+            };
+        }
+        state.metrics.inc_auth_failures();
+        return Err(ServerError::Unauthorized {
+            realm: state.config.realm.clone(),
+        });
+    }
     let Some(creds) = parse_authorization_header(headers) else {
         state.metrics.inc_auth_failures();
         return Err(ServerError::Unauthorized {
@@ -486,7 +547,24 @@ pub async fn principal_resource<S: DavStore, A: DavAuthBackend>(
     if method == Method::OPTIONS {
         return Ok(options_response());
     }
-    let _actor = authenticate_principal(&state, &headers).await?;
+    // Mailbox deletion in the panel: DELETE with the service token
+    // removes the principal and everything it owns. (Previously this
+    // fell into Basic auth and always 401'd, leaking DAV data.)
+    if method == Method::DELETE && service_token_valid(&state, &headers) {
+        return match state.store.delete_principal(&username).await {
+            Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+            Err(StoreError::NotFound) => Ok(StatusCode::NOT_FOUND.into_response()),
+            Err(e) => Err(ServerError::from(e)),
+        };
+    }
+    let actor = authenticate_principal(&state, &headers).await?;
+    if method == Method::DELETE {
+        if actor.username != username {
+            return Err(ServerError::Forbidden);
+        }
+        state.store.delete_principal(&username).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let principal = state.store.get_principal_by_username(&username).await?;
     let base = state.config.base_path.trim_end_matches('/');
 

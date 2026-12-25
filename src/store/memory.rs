@@ -169,6 +169,33 @@ impl DavStore for MemoryStore {
         Ok(p.clone())
     }
 
+    async fn delete_principal(&self, username: &str) -> Result<(), StoreError> {
+        let mut guard = self.inner.write().await;
+        let id = guard
+            .principals_by_username
+            .remove(username)
+            .ok_or(StoreError::NotFound)?;
+        guard.principals.remove(&id);
+        guard.password_hashes.remove(username);
+        let owned: Vec<Uuid> = guard
+            .collections
+            .values()
+            .filter(|c| c.owner_id == id)
+            .map(|c| c.id)
+            .collect();
+        for cid in &owned {
+            guard.collections.remove(cid);
+            guard.sync_log.remove(cid);
+        }
+        guard.objects.retain(|(cid, _), _| !owned.contains(cid));
+        guard
+            .acls
+            .retain(|(cid, grantee), _| !owned.contains(cid) && *grantee != id);
+        guard.schedule_messages.retain(|_, m| m.principal_id != id);
+        guard.locks.retain(|_, l| l.owner_principal_id != id);
+        Ok(())
+    }
+
     async fn set_principal_password_hash(
         &self,
         username: &str,
