@@ -7,7 +7,26 @@
 
 **davbay** is a lightweight, standards-compliant Rust CalDAV, CardDAV, and WebDAV server built with `#![forbid(unsafe_code)]`. It syncs calendars, tasks, and contacts cleanly across Apple Calendar/Contacts, Thunderbird, DAVx5 (Android), and webmail clients, with full `sync-collection` incremental sync, iCalendar/vCard validation, ACLs, and PostgreSQL or in-memory storage.
 
-## Highlights
+**Replaces:** SOGo / Radicale-style CalDAV+CardDAV groupware in a Mailcow-style stack.
+
+## Architecture
+
+```text
+  Apple/Thunderbird/DAVx5 ─CalDAV/CardDAV─▶ ┌──────────── davbay ────────────┐
+  mailox webmail ───────────DAV/HTTP───────▶│ principals · collections · ACLs │
+  mailox panel ─POST /admin/principals─────▶│ iCalendar/vCard validation      │
+        (service token)                     │ sync-collection incremental sync│
+                                            │ storage: PostgreSQL or memory   │
+                                            └─────────────────────────────────┘
+```
+
+## Role in the mailox suite
+
+davbay is the groupware engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); davbay serves each mailbox user's calendars, contacts and tasks to their devices over CalDAV/CardDAV/WebDAV, and powers the calendar and contacts views in the mailox webmail. When mailox creates a mailbox it provisions a matching davbay principal through the service-token admin API (see [Provisioning principals](#provisioning-principals-mailox-panel--service-api)), so users sign in to DAV with the same account.
+
+It also runs standalone as a general-purpose CalDAV/CardDAV server with bootstrap principals declared in its config file.
+
+## Features
 
 - **Standards-first DAV** — WebDAV (RFC 4918), CalDAV (RFC 4791), CardDAV (RFC 6352), WebDAV Sync (RFC 6578), ACLs (RFC 3744), and `.well-known/caldav` & `.well-known/carddav` discovery.
 - **Rich calendar & contact support** — iCalendar (`VEVENT`, `VTODO`, `VFREEBUSY`, RRULE expansion), vCard 3.0/4.0, ETags, conditional requests, and iMIP scheduling hooks.
@@ -90,7 +109,7 @@ updates display name/email/password when supplied. A principal whose
 account authenticates (bootstrap/static/shared auth) but has no DAV row
 yet is also auto-provisioned with default collections on first login.
 
-## Easy Usage & Configuration Guide
+## Configuration & usage
 
 Copy the example configuration file:
 
@@ -103,6 +122,18 @@ Environment variables override TOML: `DATABASE_URL` /
 `DAVBAY_BACKEND=memory` is set explicitly), `DAVBAY_BIND` / `BIND`,
 `DAVBAY_BASE_PATH`, `DAVBAY_REALM`, and `DAVBAY_SERVICE_TOKEN` /
 `SERVICE_TOKEN`.
+
+### Configuration file
+
+One TOML file, passed with `--config` (or the `DAVBAY_CONFIG` environment variable); see [`davbay.example.toml`](davbay.example.toml) for every option:
+
+| Section | What it controls |
+| :--- | :--- |
+| `[server]` | HTTP `bind`, public `base_path` for DAV endpoints, `max_body_bytes`, `request_timeout_secs` |
+| `[logging]` | Tracing `filter` directive and output `format` (`pretty` / `json`) |
+| `[storage]` | `backend` (`memory` for development, `postgres` for production), PostgreSQL `database_url`, `max_connections` |
+| `[auth]` | HTTP Basic `realm`, optional `service_token` for the admin API (prefer the `DAVBAY_SERVICE_TOKEN` env var), optional static `bearer_tokens` |
+| `[[principals]]` | Bootstrap users created on startup: `username`, `display_name`, `email`, `password` (or an Argon2id hash), `create_defaults` |
 
 Minimal `davbay.toml`:
 
@@ -156,7 +187,42 @@ davbay migration
 | `GET /admin/health` | Service-token detail health (backend, principal count) |
 | `GET /metrics` | Prometheus metrics (service token required when configured) |
 
-## The Mailox Suite
+## Integration with mailox
+
+In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally do not configure davbay by hand — mailox generates its environment and provisions users as mailboxes are created in the panel:
+
+- **Provisioning:** mailox calls `POST /admin/principals` with the shared `DAVBAY_SERVICE_TOKEN` whenever a mailbox is created or its password changes; the call is idempotent and creates the default calendar and contacts collections.
+- **Discovery:** mailox's autodiscover points clients at davbay's `/.well-known/caldav` and `/.well-known/carddav` endpoints, usually behind the same TLS reverse proxy as the panel.
+- **Storage:** mailox sets `DATABASE_URL` to the shared PostgreSQL, which alone selects the production backend — no TOML file is needed.
+- **Health:** mailox's watchdog polls `GET /health` (and `GET /admin/health` with the service token for backend detail).
+
+## Security
+
+- `#![forbid(unsafe_code)]`; unprivileged user in Docker.
+- Argon2id password hashing; service token compared in constant time; admin API disabled entirely when no token is configured.
+- Serve behind a TLS reverse proxy; never expose `/admin/*` or `/metrics` publicly.
+- Keep `DAVBAY_SERVICE_TOKEN` and database credentials in environment/secret files, never in git.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md): [installation](docs/installation.md) · [configuration reference](docs/configuration-reference.md) · [protocols & API reference](docs/protocols-or-api-reference.md) · [integration with mailox](docs/integration-with-mailox.md) · [operations](docs/operations.md) · [troubleshooting](docs/troubleshooting.md) · [AI agent guide](docs/ai-agent-guide.md).
+
+## Development
+
+Requires Rust 1.82+ (see `rust-version` in `Cargo.toml`).
+
+```bash
+git clone https://github.com/foisalislambd/davbay.git
+cd davbay
+cargo build --release
+cargo test --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`#![forbid(unsafe_code)]` is enforced. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## The mailox suite
 
 Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
 
