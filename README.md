@@ -7,6 +7,19 @@
 
 **davbay** is a lightweight, standards-compliant Rust CalDAV, CardDAV, and WebDAV server built with `#![forbid(unsafe_code)]`. It syncs calendars, tasks, and contacts cleanly across Apple Calendar/Contacts, Thunderbird, DAVx5 (Android), and webmail clients, with full `sync-collection` incremental sync, iCalendar/vCard validation, ACLs, and PostgreSQL or in-memory storage.
 
+**Replaces:** SOGo / Radicale-style CalDAV+CardDAV groupware in a Mailcow-style stack.
+
+## Architecture
+
+```text
+  Apple/Thunderbird/DAVx5 ─CalDAV/CardDAV─▶ ┌──────────── davbay ────────────┐
+  mailox webmail ───────────DAV/HTTP───────▶│ principals · collections · ACLs │
+  mailox panel ─POST /admin/principals─────▶│ iCalendar/vCard validation      │
+        (service token)                     │ sync-collection incremental sync│
+                                            │ storage: PostgreSQL or memory   │
+                                            └─────────────────────────────────┘
+```
+
 ## Role in the mailox suite
 
 davbay is the groupware engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); davbay serves each mailbox user's calendars, contacts and tasks to their devices over CalDAV/CardDAV/WebDAV, and powers the calendar and contacts views in the mailox webmail. When mailox creates a mailbox it provisions a matching davbay principal through the service-token admin API (see [Provisioning principals](#provisioning-principals-mailox-panel--service-api)), so users sign in to DAV with the same account.
@@ -182,6 +195,17 @@ In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally
 - **Discovery:** mailox's autodiscover points clients at davbay's `/.well-known/caldav` and `/.well-known/carddav` endpoints, usually behind the same TLS reverse proxy as the panel.
 - **Storage:** mailox sets `DATABASE_URL` to the shared PostgreSQL, which alone selects the production backend — no TOML file is needed.
 - **Health:** mailox's watchdog polls `GET /health` (and `GET /admin/health` with the service token for backend detail).
+
+## Security
+
+- `#![forbid(unsafe_code)]`; unprivileged user in Docker.
+- Argon2id password hashing; service token compared in constant time; admin API disabled entirely when no token is configured.
+- Serve behind a TLS reverse proxy; never expose `/admin/*` or `/metrics` publicly.
+- Keep `DAVBAY_SERVICE_TOKEN` and database credentials in environment/secret files, never in git.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md): [installation](docs/installation.md) · [configuration reference](docs/configuration-reference.md) · [protocols & API reference](docs/protocols-or-api-reference.md) · [integration with mailox](docs/integration-with-mailox.md) · [operations](docs/operations.md) · [troubleshooting](docs/troubleshooting.md) · [AI agent guide](docs/ai-agent-guide.md).
 
 ## Development
 
