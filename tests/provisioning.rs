@@ -416,3 +416,135 @@ fn extract_sync_token(xml: &str) -> Option<String> {
         .unwrap_or(rest.len());
     Some(rest[..end].to_owned())
 }
+
+async fn send_headers(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Body>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body.into()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, body_string(resp).await)
+}
+
+/// Webmail proxy path: service token + X-Davbay-Principal acts as the
+/// mailbox user (no mailbox password available to the panel). A wrong
+/// token must 401, and DELETE principal with the token must remove it.
+#[tokio::test]
+async fn service_impersonation_and_principal_delete_work() {
+    let app = app_with_service_token();
+    let svc = format!("Bearer {SERVICE_TOKEN}");
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/admin/principals",
+        Some(&svc),
+        Body::from(
+            r#"{"username":"frank@example.com","email":"frank@example.com","password":"frank-secret"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let propfind = r#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:current-user-principal/></D:prop></D:propfind>"#;
+    // Impersonated PROPFIND (what the mailox webmail davProxy sends).
+    let (status, body) = send_headers(
+        &app,
+        method("PROPFIND"),
+        "/dav/calendars/frank@example.com/",
+        &[
+            ("x-service-token", SERVICE_TOKEN),
+            ("x-davbay-principal", "frank@example.com"),
+            ("depth", "0"),
+        ],
+        Body::from(propfind),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+
+    // Impersonated PUT + GET round-trip.
+    let ics = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//davbay//Test//EN\nBEGIN:VEVENT\nUID:imp-1@example.com\nDTSTART:20261220T100000Z\nDTEND:20261220T110000Z\nSUMMARY:Impersonated\nEND:VEVENT\nEND:VCALENDAR\n";
+    let (status, body) = send_headers(
+        &app,
+        Method::PUT,
+        "/dav/calendars/frank@example.com/default/imp-1.ics",
+        &[
+            ("x-service-token", SERVICE_TOKEN),
+            ("x-davbay-principal", "frank@example.com"),
+            ("content-type", "text/calendar"),
+        ],
+        Body::from(ics),
+    )
+    .await;
+    assert!(
+        status == StatusCode::CREATED || status == StatusCode::NO_CONTENT,
+        "{status} {body}"
+    );
+
+    // Wrong service token: impersonation must not trigger.
+    let (status, _) = send_headers(
+        &app,
+        method("PROPFIND"),
+        "/dav/calendars/frank@example.com/",
+        &[
+            ("x-service-token", "wrong-token"),
+            ("x-davbay-principal", "frank@example.com"),
+        ],
+        Body::from(propfind),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Principal header without any token: also 401.
+    let (status, _) = send_headers(
+        &app,
+        method("PROPFIND"),
+        "/dav/calendars/frank@example.com/",
+        &[("x-davbay-principal", "frank@example.com")],
+        Body::from(propfind),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Mailbox deletion: DELETE principal with the service token.
+    let (status, _) = send_headers(
+        &app,
+        Method::DELETE,
+        "/dav/principals/frank@example.com/",
+        &[("x-service-token", SERVICE_TOKEN)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Gone: Basic auth now fails and a second delete is 404.
+    let auth = basic_auth("frank@example.com", "frank-secret");
+    let (status, _) = send(
+        &app,
+        method("PROPFIND"),
+        "/dav/",
+        Some(&auth),
+        Body::from(propfind),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send_headers(
+        &app,
+        Method::DELETE,
+        "/dav/principals/frank@example.com/",
+        &[("x-service-token", SERVICE_TOKEN)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -50,6 +50,14 @@ pub trait DavStore: Send + Sync {
         ))
     }
 
+    /// Delete a principal and everything it owns (collections, objects,
+    /// ACLs, tokens, schedule messages). Default: unsupported.
+    async fn delete_principal(&self, _username: &str) -> Result<(), StoreError> {
+        Err(StoreError::Internal(
+            "delete_principal not supported by this store".into(),
+        ))
+    }
+
     /// Read back the stored Argon2id PHC hash, if any. Default: none.
     async fn get_principal_password_hash(
         &self,

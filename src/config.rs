@@ -104,6 +104,14 @@ pub struct AuthSection {
     pub bearer_tokens: HashMap<String, String>,
     #[serde(default)]
     pub service_token: Option<String>,
+    /// Optional mailox control-plane database URL. When set, HTTP Basic
+    /// auth also accepts the mailbox password and `dav` app passwords
+    /// from mailox's `mailboxes` / `app_passwords` tables (read-only),
+    /// so panel-created credentials work for CalDAV/CardDAV even before
+    /// (or without) principal password-hash sync. Prefer the
+    /// `DAVBAY_MAILOX_DATABASE_URL` environment variable over TOML.
+    #[serde(default)]
+    pub mailox_database_url: Option<String>,
 }
 
 impl Default for AuthSection {
@@ -112,6 +120,7 @@ impl Default for AuthSection {
             realm: default_realm(),
             bearer_tokens: HashMap::new(),
             service_token: None,
+            mailox_database_url: None,
         }
     }
 }
@@ -179,7 +188,8 @@ impl AppConfig {
     /// `DATABASE_URL` / `DAVBAY_DATABASE_URL` (implies the `postgres`
     /// backend unless `DAVBAY_BACKEND=memory` is set explicitly),
     /// `DAVBAY_BACKEND`, `DAVBAY_BIND` / `BIND`, `DAVBAY_BASE_PATH`,
-    /// `DAVBAY_REALM`, and `DAVBAY_SERVICE_TOKEN` / `SERVICE_TOKEN`.
+    /// `DAVBAY_REALM`, `DAVBAY_SERVICE_TOKEN` / `SERVICE_TOKEN`, and
+    /// `DAVBAY_MAILOX_DATABASE_URL` (mailbox/app-password auth).
     /// Empty values are ignored. The in-memory backend remains the
     /// default only when no database URL is configured anywhere.
     pub fn apply_process_env(&mut self) {
@@ -216,6 +226,9 @@ impl AppConfig {
         }
         if let Some(token) = pick(&["DAVBAY_SERVICE_TOKEN", "SERVICE_TOKEN"]) {
             self.auth.service_token = Some(token);
+        }
+        if let Some(url) = pick(&["DAVBAY_MAILOX_DATABASE_URL", "MAILOX_DATABASE_URL"]) {
+            self.auth.mailox_database_url = Some(url);
         }
     }
 
