@@ -277,6 +277,7 @@ impl PgAuthBackend {
 
     /// Also accept mailox mailbox credentials / app passwords (see
     /// `DAVBAY_MAILOX_DATABASE_URL`). The pool is only ever read.
+    #[must_use]
     pub fn with_mailox_pool(mut self, mailox_pool: PgPool) -> Self {
         self.mailox_pool = Some(mailox_pool);
         self

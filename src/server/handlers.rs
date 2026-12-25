@@ -81,9 +81,7 @@ fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Res
         .config
         .service_token
         .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .is_none()
+        .is_none_or(|t| t.trim().is_empty())
     {
         return Err((
             StatusCode::NOT_FOUND,
@@ -91,19 +89,18 @@ fn check_service_token<S, A>(state: &AppState<S, A>, headers: &HeaderMap) -> Res
         )
             .into_response());
     }
-    match service_token_valid(state, headers) {
-        true => Ok(()),
-        false => {
-            state.metrics.inc_auth_failures();
-            let mut resp = (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid or missing service token"})),
-            )
-                .into_response();
-            resp.headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            Err(resp)
-        }
+    if service_token_valid(state, headers) {
+        Ok(())
+    } else {
+        state.metrics.inc_auth_failures();
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid or missing service token"})),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        Err(resp)
     }
 }
 
