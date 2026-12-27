@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/davbay.svg)](https://crates.io/crates/davbay)
 [![Docs.rs](https://docs.rs/davbay/badge.svg)](https://docs.rs/davbay)
 [![CI](https://github.com/foisalislambd/davbay/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/davbay/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **davbay** is a lightweight, standards-compliant Rust CalDAV, CardDAV, and WebDAV server built with `#![forbid(unsafe_code)]`. It syncs calendars, tasks, and contacts cleanly across Apple Calendar/Contacts, Thunderbird, DAVx5 (Android), and webmail clients, with full `sync-collection` incremental sync, iCalendar/vCard validation, ACLs, and PostgreSQL or in-memory storage.
 
@@ -29,7 +29,7 @@ It also runs standalone as a general-purpose CalDAV/CardDAV server with bootstra
 ## Features
 
 - **Standards-first DAV** — WebDAV (RFC 4918), CalDAV (RFC 4791), CardDAV (RFC 6352), WebDAV Sync (RFC 6578), ACLs (RFC 3744), and `.well-known/caldav` & `.well-known/carddav` discovery.
-- **Rich calendar & contact support** — iCalendar (`VEVENT`, `VTODO`, `VFREEBUSY`, RRULE expansion), vCard 3.0/4.0, ETags, conditional requests, and iMIP scheduling hooks.
+- **Rich calendar & contact support** — iCalendar (`VEVENT`, `VTODO`, `VFREEBUSY`, RRULE expansion), vCard 3.0/4.0, ETags, conditional requests, and RFC 6638 scheduling inbox/outbox with implicit scheduling to local principals and free-busy queries (external iMIP email delivery is the MTA's job, not davbay's).
 - **Easy deployment** — runs out of the box with in-memory storage for development or PostgreSQL for production, using Argon2id password hashing and optional bearer tokens.
 
 ## Quick Start
@@ -236,9 +236,5 @@ Mailox is built as five focused, standalone Rust engines that work seamlessly to
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE) or
+<https://www.apache.org/licenses/LICENSE-2.0>).
