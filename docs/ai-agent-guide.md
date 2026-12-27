@@ -1,6 +1,6 @@
 # davbay — AI agent guide
 
-Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying davbay v0.2.1. davbay is the Rust CalDAV, CardDAV and WebDAV server of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces SOGo / Radicale-style CalDAV+CardDAV groupware in a Mailcow-style stack.
+Exact, copy-pasteable instructions for an AI agent (or a human in a hurry) deploying, configuring and verifying davbay v0.2.3. davbay is the Rust CalDAV, CardDAV and WebDAV server of the [mailox](https://github.com/foisalislambd/mailox) suite; it replaces SOGo / Radicale-style CalDAV+CardDAV groupware in a Mailcow-style stack.
 
 ## Rules
 
